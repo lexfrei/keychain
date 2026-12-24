@@ -467,6 +467,63 @@ func TestCLINotFoundClassification(t *testing.T) {
 	}
 }
 
+// TestCLILockedAndAccessDeniedClassification pins the two conditions the CLI
+// backend shares with the native one: security(1) truncates the OSStatus to its
+// low byte, so errSecInteractionNotAllowed (-25308) arrives as exit 36 and
+// errSecAuthFailed (-25293) as 51. A caller that branches with errors.Is must
+// see ErrLocked or ErrAccessDenied whichever darwin backend it selected.
+func TestCLILockedAndAccessDeniedClassification(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		code  int
+		want  error
+		other error
+	}{
+		{"locked", securityCLILocked, ErrLocked, ErrAccessDenied},
+		{"access denied", securityCLIAccessDenied, ErrAccessDenied, ErrLocked},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			status := exitStatus(t, tt.code)
+
+			_, err := securityTool{spawn: (&fakeSpawn{err: status}).spawn}.get("svc", "acct")
+			if !errors.Is(err, tt.want) {
+				t.Errorf("get on exit %d = %v, want %v", tt.code, err, tt.want)
+			}
+
+			if errors.Is(err, tt.other) {
+				t.Errorf("get on exit %d = %v, must not be %v", tt.code, err, tt.other)
+			}
+
+			if errors.Is(err, errItemNotFound) {
+				t.Errorf("get on exit %d = %v, must not be errItemNotFound", tt.code, err)
+			}
+
+			err = securityTool{spawn: (&fakeSpawn{err: status}).spawn}.set("svc", "acct", []byte("v"))
+			if !errors.Is(err, tt.want) {
+				t.Errorf("set on exit %d = %v, want %v", tt.code, err, tt.want)
+			}
+
+			err = securityTool{spawn: (&fakeSpawn{err: status}).spawn}.del("svc", "acct")
+			if !errors.Is(err, tt.want) {
+				t.Errorf("del on exit %d = %v, want %v", tt.code, err, tt.want)
+			}
+		})
+	}
+
+	plain := exitStatus(t, 1)
+
+	_, err := securityTool{spawn: (&fakeSpawn{err: plain}).spawn}.get("svc", "acct")
+	if errors.Is(err, ErrLocked) || errors.Is(err, ErrAccessDenied) {
+		t.Errorf("get on exit 1 = %v, must not classify as locked or access denied", err)
+	}
+}
+
 // largestStdinSecret returns the largest secret, in bytes, whose upsert line
 // still fits the interactive mode for this key. It asks the production renderer
 // instead of repeating its arithmetic, so the boundary under test is the one the
