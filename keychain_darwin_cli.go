@@ -33,6 +33,12 @@ const (
 	// delete, both of which run as one-shot argv invocations.
 	securityCLINotFound = 44
 
+	// The same low-byte truncation carries the two conditions the native backend
+	// classifies: errSecInteractionNotAllowed (-25308) surfaces as 36 and
+	// errSecAuthFailed (-25293) as 51.
+	securityCLILocked       = 36
+	securityCLIAccessDenied = 51
+
 	// securityCLITimeout bounds each security(1) invocation so a wedged tool can
 	// never hang a caller; a local keychain operation completes in milliseconds.
 	securityCLITimeout = 30 * time.Second
@@ -201,7 +207,7 @@ func (s securityTool) exec(subcommand, stdin string, argv ...string) ([]byte, er
 
 	stdout, stderr, err := spawn(stdin, argv...)
 	if err != nil {
-		return stdout, securityError(subcommand, string(stderr), err)
+		return stdout, classifySecurityError(securityError(subcommand, string(stderr), err))
 	}
 
 	return stdout, nil
@@ -235,9 +241,29 @@ func spawnSecurity(stdin string, args ...string) ([]byte, []byte, error) {
 
 // isSecurityNotFound reports whether err is a security(1) exit for an absent item.
 func isSecurityNotFound(err error) bool {
+	return isSecurityExit(err, securityCLINotFound)
+}
+
+// isSecurityExit reports whether err carries exit status code from security(1).
+func isSecurityExit(err error, code int) bool {
 	var exitErr *exec.ExitError
 
-	return errors.As(err, &exitErr) && exitErr.ExitCode() == securityCLINotFound
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
+}
+
+// classifySecurityError tags the exit statuses the native backend classifies
+// with the same sentinels, so a caller sees one classification whichever
+// darwin backend it selected.
+func classifySecurityError(err error) error {
+	if isSecurityExit(err, securityCLILocked) {
+		return fmt.Errorf("keychain: darwin cli: %w: %w", ErrLocked, err)
+	}
+
+	if isSecurityExit(err, securityCLIAccessDenied) {
+		return fmt.Errorf("keychain: darwin cli: %w: %w", ErrAccessDenied, err)
+	}
+
+	return err
 }
 
 func securityError(subcommand, stderr string, err error) error {
