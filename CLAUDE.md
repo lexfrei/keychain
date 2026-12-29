@@ -45,7 +45,7 @@ Create/Copy returns a +1 reference — the caller releases it. Wrap every CF cre
 
 ## Backend contract
 
-- Each backend implements the unexported `backend` interface and hides its own platform quirk internally. Windows chunking lives in the Windows backend; macOS and Linux items stay a single, inspectable, raw entry with no shared chunking layer.
+- Each backend implements the unexported `backend` interface and hides its own platform quirk internally. Windows chunking lives in the Windows backend; macOS and Linux items stay a single, inspectable, raw entry with no shared chunking layer. The one exception is the macOS security-CLI path: a value that does not fit the tool's stdin line is split over several items, because the only way to pass it whole is argv.
 - Each backend maps its native not-found (`errSecItemNotFound`, an empty D-Bus search, `ERROR_NOT_FOUND`) to the internal `errItemNotFound`, which the public functions map to the exported `ErrNotFound`.
 
 ## CI and merge gate

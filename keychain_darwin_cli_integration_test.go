@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -90,13 +91,7 @@ func TestDarwinCLIPropagatesSubcommandStatus(t *testing.T) {
 // TestDarwinCLITransportBoundary is the real-tool half of the transport rule the
 // unit tests pin. It writes with the longest key whose line still fits, so the
 // line lands exactly on the cap, and then with the first key whose line does not
-// fit, which is the first value to go back on argv. Both must read back
-// byte-for-byte.
-//
-// Each case also compares the stored value against the base64 the writer sent.
-// That string is what the argv form has always written, so it proves the two
-// transports store identical bytes and an item written by either is readable by
-// the other — no migration, no mode to keep track of.
+// fit, which is the first value to be split. Both must read back byte-for-byte.
 func TestDarwinCLITransportBoundary(t *testing.T) {
 	kc := New(WithSecurityCLI())
 	secret := patternBytes(2048)
@@ -143,23 +138,89 @@ func TestDarwinCLITransportBoundary(t *testing.T) {
 			}
 
 			stored := rawSecurityValue(t, tt.service, account)
-			if stored != encoded {
-				t.Fatalf("stored value is not the base64 the writer sent: got %d chars, want %d",
-					len(stored), len(encoded))
+			if whole := stored == encoded; whole != tt.wantStdin {
+				t.Fatalf("whole value in one item = %v, want %v", whole, tt.wantStdin)
 			}
 		})
 	}
 }
 
-// TestDarwinCLIContractPayloadStaysOnArgv pins that the payload this library
-// exists for is nowhere near the line: 16 KB of base64 is several times the cap,
-// so it takes the argv route and the contract's byte-exactness is unaffected by
-// anything the interactive mode does.
-func TestDarwinCLIContractPayloadStaysOnArgv(t *testing.T) {
-	_, onStdin := upsertLine("svc", "acct",
-		base64.StdEncoding.EncodeToString(patternBytes(16*1024)))
-	if onStdin {
-		t.Fatal("the 16 KB contract payload was routed to the stdin line")
+// TestDarwinCLISecretStaysOffArgv runs the real tool and records every argv it
+// was started with, over a value stored whole by an older version, a split one
+// that replaces it, and a key one line cannot carry.
+func TestDarwinCLISecretStaysOffArgv(t *testing.T) {
+	var calls []spawnCall
+
+	tool := securityTool{spawn: func(held *os.File, stdin string, args ...string) ([]byte, []byte, error) {
+		calls = append(calls, spawnCall{stdin: stdin, args: args})
+
+		return spawnSecurity(held, stdin, args...)
+	}}
+	base := uniqueService(t)
+	old, secret := patternBytes(5466), patternBytes(16*1024 + 1)[1:]
+
+	for _, service := range []string{base, base + "\nwith newline"} {
+		const account = "off-argv"
+
+		t.Cleanup(func() { _ = tool.del(service, account) })
+
+		_, _, err := spawnSecurity(nil, "", addGenericPassword, "-s", service, "-a", account,
+			"-w", base64.StdEncoding.EncodeToString(old))
+		if err != nil {
+			t.Fatalf("store the old form: %v", err)
+		}
+
+		assertStored(t, tool, service, account, old)
+
+		for _, value := range [][]byte{secret, old, []byte("short"), secret} {
+			mustSet(t, tool, service, account, value)
+			assertStored(t, tool, service, account, value)
+			assertNoSecretInArgv(t, calls, value)
+		}
+
+		header, err := tool.storedSplit(service, account)
+		if err != nil || header.parts == 0 {
+			t.Fatalf("storedSplit = %+v, %v; want the header of a split value", header, err)
+		}
+
+		err = tool.del(service, account)
+		if err != nil {
+			t.Fatalf("del: %v", err)
+		}
+
+		_, err = tool.findValue(partService(service, account), partAccount(header.id, 0))
+		if !errors.Is(err, errItemNotFound) {
+			t.Errorf("a part after del = %v, want errItemNotFound", err)
+		}
+	}
+}
+
+// TestDarwinCLIReplacesANativeItem covers the move to WithSecurityCLI: the item
+// is bound to this binary's code identity, so reading its value from the tool
+// would raise a prompt, while Set must replace it without one.
+func TestDarwinCLIReplacesANativeItem(t *testing.T) {
+	kc := New(WithSecurityCLI())
+	service := uniqueService(t)
+
+	for account, size := range map[string]int{"short": 16, "split": 16 * 1024} {
+		t.Cleanup(func() { _ = kc.Delete(service, account) })
+
+		err := Set(service, account, []byte("native"))
+		if err != nil {
+			t.Fatalf("native Set: %v", err)
+		}
+
+		want := patternBytes(size)
+
+		err = kc.Set(service, account, want)
+		if err != nil {
+			t.Fatalf("CLI Set over a native item: %v", err)
+		}
+
+		got, err := kc.Get(service, account)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Get = %d bytes, %v; want the %d stored", len(got), err, len(want))
+		}
 	}
 }
 

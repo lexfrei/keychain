@@ -21,10 +21,11 @@ linters:
       threshold: 100
     gosec:
       # G702 (command-injection taint) fires on the darwin security-CLI backend,
-      # which execs the fixed absolute /usr/bin/security with the caller's
-      # service, account, and secret passed as separate argv elements (no shell).
-      # That is the intended data flow of a secret store, not an injectable
-      # command line. Only this one rule is excluded; the rest of gosec stays on.
+      # which execs the fixed absolute /usr/bin/security with no shell: the
+      # caller's service and account go as separate argv elements or, with the
+      # secret, as a quoted line on standard input. That is the intended data
+      # flow of a secret store, not an injectable command line. Only this one
+      # rule is excluded; the rest of gosec stays on.
       excludes:
         - G702
     goconst:

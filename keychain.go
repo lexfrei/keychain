@@ -144,19 +144,28 @@ func WithLogger(logger *slog.Logger) Option {
 // across apps. The trade is that any process of the user can then read the item
 // without a prompt.
 //
-// The value reaches the tool on its standard input, so it does not appear in
-// this process's argument list. security(1) says the same thing about the
-// alternative in its own usage text: "Use of the -p or -w options is insecure."
+// The value only ever reaches the tool on its standard input, never in an
+// argument list. security(1) says why in its own usage text: "Use of the -p or -w
+// options is insecure." The tool reads about 4 KB per command, so a longer secret
+// (from about 3 KB, less the length of the service and account), or one whose
+// service or account holds a newline, is split over several items; the item under
+// the service and account then holds a header naming them. Get and Delete handle
+// both forms, and items that versions up to v1.2.0 stored whole stay readable.
+// Those versions fail to decode a split item. A service or account holding a NUL
+// is an error.
 //
-// Two cases still use the argument list, where the value is briefly visible to
-// the same user in ps: a secret whose base64 does not fit the roughly 4 KB line
-// the tool reads per command (about 3 KB of secret, less the length of the
-// service and account), and a service or account holding a newline, which one
-// line cannot carry. Exposure there is the lesser fault against storing a
-// truncated secret. The same tool buffer is what limits go-keyring on macOS,
-// which guards the identical command with ErrSetDataTooBig. A service or account
-// holding a NUL works on neither route, as it never did: Go rejects such an
-// argument before the process starts.
+// Replacing a split secret is atomic for readers: they see the old value or the
+// new one. Set and Delete of one user exclude each other across processes by
+// locking ~/Library/Keychains; either gives up with an error after a minute of
+// waiting. Where that directory cannot be locked they go ahead without it, and
+// programs that write one split secret at the same moment can lose it. A Set
+// that fails or is cut short can leave unreferenced items behind, which Delete
+// removes. If the old items cannot be removed, Set returns an error although
+// the new value is stored.
+//
+// Delete in v1.2.0 and earlier reports success on a split item but removes only
+// the header: the secret stays in the keychain until a later version deletes it.
+// Their Set over a split item leaves the old secret behind in the same way.
 //
 // It is a no-op on Linux and Windows, whose stores are user-scoped with no such
 // partitioning. A binary code-signed with a stable Apple Team ID does not need

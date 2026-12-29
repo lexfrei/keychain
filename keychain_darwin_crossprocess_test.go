@@ -17,13 +17,14 @@ import (
 // invocation — a different code identity than this test. Because the CLI path
 // stores into the stable apple-tool partition, security reads it with no prompt.
 // The value is the base64 the CLI path writes, so it is decoded before comparing.
+// It is short enough to be stored whole; a split one is not a single raw read.
 func TestDarwinCLICrossIdentity(t *testing.T) {
 	kc := New(WithSecurityCLI())
 	service := uniqueService(t)
 
 	const account = "cli-cross-identity"
 
-	secret := patternBytes(crossProcessSize)
+	secret := patternBytes(1024)
 
 	t.Cleanup(func() { _ = kc.Delete(service, account) })
 
