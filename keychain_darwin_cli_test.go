@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,6 +23,7 @@ var errSpawnFailed = errors.New("exit status 45")
 type spawnCall struct {
 	stdin string
 	args  []string
+	held  *os.File
 }
 
 // fakeSpawn stands in for the process seam so these tests assert what would be
@@ -32,20 +35,22 @@ type fakeSpawn struct {
 	err    error
 }
 
-func (f *fakeSpawn) spawn(stdin string, args ...string) ([]byte, []byte, error) {
+func (f *fakeSpawn) spawn(_ *os.File, stdin string, args ...string) ([]byte, []byte, error) {
 	f.calls = append(f.calls, spawnCall{stdin: stdin, args: args})
 
 	return f.stdout, f.stderr, f.err
 }
 
-func (f *fakeSpawn) only(t *testing.T) spawnCall {
+// onlyWrite returns the one invocation that fed the tool a command line.
+func (f *fakeSpawn) onlyWrite(t *testing.T) spawnCall {
 	t.Helper()
 
-	if len(f.calls) != 1 {
-		t.Fatalf("security invocations = %d, want exactly 1", len(f.calls))
+	writes := slices.DeleteFunc(slices.Clone(f.calls), func(call spawnCall) bool { return call.stdin == "" })
+	if len(writes) != 1 {
+		t.Fatalf("commands on stdin = %d, want exactly 1", len(writes))
 	}
 
-	return f.calls[0]
+	return writes[0]
 }
 
 // TestQuoteSecurityArg pins the quoting that `security -i` actually accepts. Its
@@ -103,12 +108,12 @@ func TestCLISetKeepsTheSecretOffArgv(t *testing.T) {
 	encoded := base64.StdEncoding.EncodeToString(secret)
 	spy := &fakeSpawn{}
 
-	err := securityTool{spawn: spy.spawn}.set("svc", "acct", secret)
+	err := securityTool{spawn: spy.spawn, lockDir: t.TempDir()}.set("svc", "acct", secret)
 	if err != nil {
 		t.Fatalf("set: %v", err)
 	}
 
-	call := spy.only(t)
+	call := spy.onlyWrite(t)
 
 	if len(call.args) != 1 || call.args[0] != securityInteractive {
 		t.Fatalf("argv = %q, want [%q]", call.args, securityInteractive)
@@ -170,12 +175,12 @@ func TestCLISetQuotesTheKeyOnStdin(t *testing.T) {
 
 			spy := &fakeSpawn{}
 
-			err := securityTool{spawn: spy.spawn}.set(tt.service, tt.account, []byte("v"))
+			err := securityTool{spawn: spy.spawn, lockDir: t.TempDir()}.set(tt.service, tt.account, []byte("v"))
 			if err != nil {
 				t.Fatalf("set: %v", err)
 			}
 
-			call := spy.only(t)
+			call := spy.onlyWrite(t)
 			if call.stdin != tt.want {
 				t.Errorf("stdin = %q, want %q", call.stdin, tt.want)
 			}
@@ -183,15 +188,14 @@ func TestCLISetQuotesTheKeyOnStdin(t *testing.T) {
 	}
 }
 
-// TestCLISetTransportBoundary pins where a value stops fitting on stdin. Past
+// TestCLISetTransportBoundary pins where a value stops fitting on one line. Past
 // securityCLILineMax the tool's read cuts the command, so the value loses its
 // tail and the remainder is parsed as another command: fed the 16 KB contract
 // payload it stored a 4008-byte prefix of the 21848 base64 bytes and created
 // the item regardless (measured with a 43-byte service name; how much survives
-// depends on how much of the line the key spends). Byte-exactness at any size
-// is the contract, so a value that does not fit goes back on argv, where the
-// only bound is ARG_MAX. What the cap itself is worth is measured against the
-// tool in TestDarwinCLIReadsAtMost4095Bytes, not asserted here.
+// depends on how much of the line the key spends). What the cap itself is worth
+// is measured against the tool in TestDarwinCLIReadsAtMost4095Bytes, not
+// asserted here.
 func TestCLISetTransportBoundary(t *testing.T) {
 	t.Parallel()
 
@@ -205,90 +209,28 @@ func TestCLISetTransportBoundary(t *testing.T) {
 	tests := []struct {
 		name      string
 		size      int
-		wantStdin bool
+		wantItems int
 	}{
-		{"largest value that fits on one line", fits, true},
-		{"one byte past the line buffer", fits + 1, false},
+		{"largest value that fits on one line", fits, 1},
+		{"one byte past the line buffer", fits + 1, 3},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			secret := patternBytes(tt.size)
-			encoded := base64.StdEncoding.EncodeToString(secret)
-			spy := &fakeSpawn{}
+			fake := newFakeSecurity(t)
+			mustSet(t, fake.tool(), service, account, patternBytes(tt.size))
 
-			err := securityTool{spawn: spy.spawn}.set(service, account, secret)
-			if err != nil {
-				t.Fatalf("set: %v", err)
-			}
-
-			call := spy.only(t)
-
-			if !tt.wantStdin {
-				assertArgvUpsert(t, call, service, account, encoded)
-
-				return
-			}
-
-			if len(call.args) != 1 || call.args[0] != securityInteractive {
-				t.Fatalf("argv = %q, want [%q]", call.args, securityInteractive)
-			}
-
-			if len(call.stdin) > securityCLILineMax {
-				t.Errorf("stdin line = %d bytes, over the %d the tool reads", len(call.stdin), securityCLILineMax)
-			}
-
-			if !strings.Contains(call.stdin, encoded) {
-				t.Error("stdin line does not carry the encoded value")
+			if len(fake.items) != tt.wantItems {
+				t.Errorf("stored as %d items, want %d", len(fake.items), tt.wantItems)
 			}
 		})
 	}
 }
 
-// TestCLISetUsesArgvForAKeyTheLineCannotCarry keeps the upsert working for a key
-// the stdin form cannot express. A command reaches `security -i` as one line, so
-// a service or account holding a newline would end the line early and the tail
-// would be parsed as a second security command. argv carries a newline intact,
-// which is what the path did before the stdin transport, so such a key keeps
-// working rather than starting to fail.
-func TestCLISetUsesArgvForAKeyTheLineCannotCarry(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name    string
-		service string
-		account string
-	}{
-		{"newline in service", "sv\nc", "acct"},
-		{"newline in account", "svc", "ac\nct"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			secret := []byte("v")
-			encoded := base64.StdEncoding.EncodeToString(secret)
-			spy := &fakeSpawn{}
-
-			err := securityTool{spawn: spy.spawn}.set(tt.service, tt.account, secret)
-			if err != nil {
-				t.Fatalf("set: %v", err)
-			}
-
-			assertArgvUpsert(t, spy.only(t), tt.service, tt.account, encoded)
-		})
-	}
-}
-
-// TestCLISetFailsForAKeyHoldingNUL pins what a NUL in the key actually does,
-// which is neither transport working. The stdin line cannot carry it, and the
-// argv fallback does not get as far as the tool: Go refuses to build the
-// argument vector, so no process starts and no item is written. This is
-// unchanged from before the stdin transport and is asserted against the real
-// spawn precisely because the failure happens before any keychain is touched.
+// TestCLISetFailsForAKeyHoldingNUL pins that a NUL in the key, which neither
+// transport can carry, fails before any process starts, so nothing is written.
 func TestCLISetFailsForAKeyHoldingNUL(t *testing.T) {
 	t.Parallel()
 
@@ -305,7 +247,9 @@ func TestCLISetFailsForAKeyHoldingNUL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			err := securityTool{}.set(tt.service, tt.account, []byte("v"))
+			spy := &fakeSpawn{}
+
+			err := securityTool{spawn: spy.spawn, lockDir: t.TempDir()}.set(tt.service, tt.account, []byte("v"))
 			if err == nil {
 				t.Fatal("set with a NUL in the key returned nil")
 			}
@@ -314,18 +258,12 @@ func TestCLISetFailsForAKeyHoldingNUL(t *testing.T) {
 				t.Errorf("error %q does not name the subcommand", err)
 			}
 
-			// Assert the mechanism, not just that something failed: EINVAL from
-			// building the argument vector is what guarantees no process ran. An
-			// exit status would mean the tool was spawned after all, and this
-			// test — which runs under a plain `go test` — would be writing a
-			// NUL-bearing key into the developer's own login keychain.
 			if !errors.Is(err, syscall.EINVAL) {
-				t.Errorf("error %v is not EINVAL, so the argument vector was accepted", err)
+				t.Errorf("error %v is not EINVAL", err)
 			}
 
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				t.Errorf("error %v is an exit status, so a process was spawned", err)
+			if len(spy.calls) != 0 {
+				t.Errorf("security ran %d times, want 0", len(spy.calls))
 			}
 		})
 	}
@@ -356,59 +294,27 @@ func TestCLIGetRejectsAValueItDidNotWrite(t *testing.T) {
 	}
 }
 
-// assertArgvUpsert checks that call is the one-shot argv form of the upsert.
-func assertArgvUpsert(t *testing.T, call spawnCall, service, account, encoded string) {
-	t.Helper()
-
-	if call.stdin != "" {
-		t.Errorf("stdin = %q, want empty (the argv form feeds nothing)", call.stdin)
-	}
-
-	want := []string{"add-generic-password", "-U", "-s", service, "-a", account, "-w", encoded}
-	if len(call.args) != len(want) {
-		t.Fatalf("argv = %q, want %q", call.args, want)
-	}
-
-	for i := range want {
-		if call.args[i] != want[i] {
-			t.Fatalf("argv = %q, want %q", call.args, want)
-		}
-	}
-}
-
-// TestCLIGetAndDeleteStayOnArgv pins that only the write moved. find-generic-
-// password prints a value and receives none; delete-generic-password carries
-// none. Neither has a secret to hide, and argv keeps them one-shot, so the
-// exit-status mapping below is the tool's own.
+// TestCLIGetAndDeleteStayOnArgv pins that only the write uses standard input.
+// find-generic-password prints a value and receives none; delete-generic-password
+// carries none. Neither has a secret to hide, and argv keeps them one-shot, so
+// the exit-status mapping below is the tool's own.
 func TestCLIGetAndDeleteStayOnArgv(t *testing.T) {
 	t.Parallel()
 
-	spy := &fakeSpawn{stdout: []byte("dg==\n")}
+	fake := newFakeSecurity(t)
+	fake.items = []storedItem{{service: "svc", account: "acct", value: "dg=="}}
 
-	got, err := securityTool{spawn: spy.spawn}.get("svc", "acct")
-	if err != nil {
-		t.Fatalf("get: %v", err)
-	}
+	assertStored(t, fake.tool(), "svc", "acct", []byte("v"))
 
-	if string(got) != "v" {
-		t.Errorf("get = %q, want %q", got, "v")
-	}
-
-	call := spy.only(t)
-	if call.stdin != "" || len(call.args) == 0 || call.args[0] != "find-generic-password" {
-		t.Errorf("get spawned %q with stdin %q, want the find-generic-password argv form", call.args, call.stdin)
-	}
-
-	spy = &fakeSpawn{}
-
-	err = securityTool{spawn: spy.spawn}.del("svc", "acct")
+	err := fake.tool().del("svc", "acct")
 	if err != nil {
 		t.Fatalf("del: %v", err)
 	}
 
-	call = spy.only(t)
-	if call.stdin != "" || len(call.args) == 0 || call.args[0] != "delete-generic-password" {
-		t.Errorf("del spawned %q with stdin %q, want the delete-generic-password argv form", call.args, call.stdin)
+	for _, call := range fake.calls {
+		if call.stdin != "" || call.args[0] == securityInteractive {
+			t.Errorf("spawned %q with stdin %q, want the argv form", call.args, call.stdin)
+		}
 	}
 }
 
@@ -424,9 +330,9 @@ func TestCLIErrorNamesTheSubcommand(t *testing.T) {
 		err:    errSpawnFailed,
 	}
 
-	err := securityTool{spawn: spy.spawn}.set("svc", "acct", []byte("v"))
+	_, err := securityTool{spawn: spy.spawn}.runLine(addGenericPassword, "line")
 	if err == nil {
-		t.Fatal("set returned nil for a failing security invocation")
+		t.Fatal("runLine returned nil for a failing security invocation")
 	}
 
 	if !strings.Contains(err.Error(), "add-generic-password") {
@@ -454,7 +360,7 @@ func TestCLINotFoundClassification(t *testing.T) {
 		t.Errorf("get on exit 44 = %v, want errItemNotFound", err)
 	}
 
-	err = securityTool{spawn: (&fakeSpawn{err: notFound}).spawn}.del("svc", "acct")
+	err = securityTool{spawn: (&fakeSpawn{err: notFound}).spawn, lockDir: t.TempDir()}.del("svc", "acct")
 	if !errors.Is(err, errItemNotFound) {
 		t.Errorf("del on exit 44 = %v, want errItemNotFound", err)
 	}

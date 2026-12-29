@@ -8,8 +8,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -54,7 +56,7 @@ const (
 	// identical line with ErrSetDataTooBig — but counts the newline into its
 	// 4096, so it admits a 4095-byte line, the length where a failed add reports
 	// success. This cap is a byte tighter on purpose. A value that would cross it
-	// goes back on argv instead, where the only bound is ARG_MAX.
+	// is split over several items instead.
 	securityCLILineMax = 4094
 )
 
@@ -62,48 +64,107 @@ const (
 // value spawns the real tool; the unit tests substitute spawn to read back the
 // argv and standard input an invocation would have received.
 type securityTool struct {
-	spawn func(stdin string, args ...string) (stdout, stderr []byte, err error)
+	spawn func(held *os.File, stdin string, args ...string) (stdout, stderr []byte, err error)
+
+	// lockDir is the directory lock takes; empty means the user's keychains.
+	lockDir string
+
+	// held is the lock a set or del runs under, nil if there is none.
+	held *os.File
 }
 
 // set upserts via `security add-generic-password -U`. The value is base64 so
-// arbitrary bytes survive: neither an argv element nor a line of the tool's
-// standard input can contain a NUL, and real secrets (and the 16 KB contract
-// payload) do.
+// arbitrary bytes survive: a line of the tool's standard input cannot contain a
+// NUL, and real secrets (and the 16 KB contract payload) do.
 //
-// The command line goes to the tool's standard input, keeping the value out of
-// this process's argv and so out of `ps` and out of anything that records
-// process arguments. Where the line does not fit (see upsertLine) the value
-// falls back to argv: exposure in the process list is the lesser fault against a
-// silently truncated item.
+// The value only ever goes to the tool's standard input, never to argv, which
+// `ps` shows to every local user. One that a single line cannot carry (see
+// upsertLine) is split over several items.
 func (s securityTool) set(service, account string, secret []byte) error {
+	// Neither transport can carry a NUL in the key. exec would refuse it too, but
+	// only once the parts of a split value had been stored.
+	if strings.Contains(service, "\x00") || strings.Contains(account, "\x00") {
+		return securityError(addGenericPassword, "NUL in service or account", syscall.EINVAL)
+	}
+
+	held, err := s.lock()
+	if err != nil {
+		return err
+	}
+	defer held.Close()
+
+	s.held = held
+
 	encoded := base64.StdEncoding.EncodeToString(secret)
 
 	line, ok := upsertLine(service, account, encoded)
 	if !ok {
-		_, err := s.runArgs(addGenericPassword, "-U", "-s", service, "-a", account, "-w", encoded)
+		return s.setSplit(service, account, encoded)
+	}
 
+	prior, err := s.storedSplit(service, account)
+	if err != nil {
 		return err
 	}
 
-	_, err := s.runLine(addGenericPassword, line)
+	_, err = s.runLine(addGenericPassword, line)
+	if err != nil {
+		return err
+	}
 
-	return err
+	return s.deleteParts(service, account, prior)
 }
 
-// get reads the value with `security find-generic-password -w` and decodes the
-// base64 that set wrote. An absent item maps to errItemNotFound. It stays on
-// argv: the subcommand prints a value, it never receives one.
+// get reads the value and decodes the base64 that set wrote, collecting the parts
+// first if the item holds a header. An absent item maps to errItemNotFound.
+//
+// A part can be missing because another process replaced the value after the
+// header was read, so get starts over as long as the header keeps changing. A
+// header that stays while its part is gone has no value to return.
 func (s securityTool) get(service, account string) ([]byte, error) {
+	previous := ""
+
+	for {
+		value, err := s.findValue(service, account)
+		if err != nil {
+			return nil, err
+		}
+
+		header, split := parseSplitHeader(value)
+		if !split {
+			return decodeStored(value)
+		}
+
+		encoded, err := s.readParts(service, account, header)
+		if err == nil {
+			return decodeStored(encoded)
+		}
+
+		if !errors.Is(err, errItemNotFound) || value == previous {
+			return nil, err
+		}
+
+		previous = value
+	}
+}
+
+// findValue prints one item's value with `security find-generic-password -w`. It
+// stays on argv: the subcommand prints a value, it never receives one.
+func (s securityTool) findValue(service, account string) (string, error) {
 	stdout, err := s.runArgs(findGenericPassword, "-s", service, "-a", account, "-w")
 	if err != nil {
 		if isSecurityNotFound(err) {
-			return nil, errItemNotFound
+			return "", errItemNotFound
 		}
 
-		return nil, err
+		return "", err
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(strings.TrimRight(string(stdout), "\n"))
+	return strings.TrimRight(string(stdout), "\n"), nil
+}
+
+func decodeStored(encoded string) ([]byte, error) {
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return nil, fmt.Errorf("keychain: darwin cli: decode stored value: %w", err)
 	}
@@ -117,35 +178,46 @@ func (s securityTool) get(service, account string) ([]byte, error) {
 	return decoded, nil
 }
 
-// del removes the item. An absent item maps to errItemNotFound, which the public
-// Delete turns into a no-op (idempotent). It carries no value, so it stays on
-// argv too.
+// del removes the item and then its parts, so a reader never meets a header whose
+// parts are going away. An absent item maps to errItemNotFound, which the public
+// Delete turns into a no-op (idempotent); parts are looked for even then, since
+// an interrupted set or del can leave some behind.
 func (s securityTool) del(service, account string) error {
-	_, err := s.runArgs(deleteGenericPassword, "-s", service, "-a", account)
+	held, err := s.lock()
 	if err != nil {
-		if isSecurityNotFound(err) {
-			return errItemNotFound
-		}
-
 		return err
+	}
+	defer held.Close()
+
+	s.held = held
+
+	_, err = s.runArgs(deleteGenericPassword, "-s", service, "-a", account)
+
+	absent := isSecurityNotFound(err)
+	if err != nil && !absent {
+		return err
+	}
+
+	err = s.deleteAllParts(service, account)
+	if err != nil {
+		return err
+	}
+
+	if absent {
+		return errItemNotFound
 	}
 
 	return nil
 }
 
 // upsertLine renders the upsert as one line for the interactive mode, or reports
-// false when the tool cannot receive it and the caller must use argv.
+// false when the tool cannot receive it and the value has to be split.
 //
 // Two things do not fit on that line. A line longer than securityCLILineMax is
 // split, and its tail is parsed as a further command. And a service or account
 // holding a newline or a NUL cannot be transported at all: the newline would end
 // the line early, letting the remainder of a crafted name run as a second
 // security command, and the NUL would cut the tool's C string short.
-//
-// Both fall back to argv, which is the route they took before this transport
-// existed. What happens there differs, and neither outcome is new: argv carries
-// a newline intact, while a NUL fails inside Go before the process starts, so a
-// NUL-bearing key has never reached the tool by either route.
 func upsertLine(service, account, encoded string) (string, bool) {
 	if strings.ContainsAny(service, "\n\x00") || strings.ContainsAny(account, "\n\x00") {
 		return "", false
@@ -199,7 +271,7 @@ func (s securityTool) exec(subcommand, stdin string, argv ...string) ([]byte, er
 		spawn = spawnSecurity
 	}
 
-	stdout, stderr, err := spawn(stdin, argv...)
+	stdout, stderr, err := spawn(s.held, stdin, argv...)
 	if err != nil {
 		return stdout, securityError(subcommand, string(stderr), err)
 	}
@@ -207,20 +279,36 @@ func (s securityTool) exec(subcommand, stdin string, argv ...string) ([]byte, er
 	return stdout, nil
 }
 
-// spawnSecurity runs /usr/bin/security. The command path is a fixed absolute
-// path and no shell is involved, so the service, account, and value are data
-// either way: as separate argv elements, or as one quoted line on the tool's
-// standard input.
-func spawnSecurity(stdin string, args ...string) ([]byte, []byte, error) {
+// spawnSecurity runs /usr/bin/security, a fixed absolute path.
+func spawnSecurity(held *os.File, stdin string, args ...string) ([]byte, []byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), securityCLITimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, securityPath, args...)
+	cmd := toolCommand(ctx, securityPath, held, stdin, args...)
 
 	var stdout, stderr bytes.Buffer
 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+// toolCommand prepares one run of the tool. No shell is involved, so the service,
+// account, and value are data either way: as separate argv elements, or as one
+// quoted line on the tool's standard input.
+//
+// The tool inherits held. If this process is killed, the tool may still complete
+// its write, and the lock must last until then or that write could land on top of
+// what the next holder stored.
+func toolCommand(ctx context.Context, path string, held *os.File, stdin string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, args...)
+
+	if held != nil {
+		cmd.ExtraFiles = []*os.File{held}
+	}
 
 	if stdin != "" {
 		// The interactive mode reads commands until EOF, which closing the pipe
@@ -228,9 +316,7 @@ func spawnSecurity(stdin string, args ...string) ([]byte, []byte, error) {
 		cmd.Stdin = strings.NewReader(stdin + "\n")
 	}
 
-	err := cmd.Run()
-
-	return stdout.Bytes(), stderr.Bytes(), err
+	return cmd
 }
 
 // isSecurityNotFound reports whether err is a security(1) exit for an absent item.
