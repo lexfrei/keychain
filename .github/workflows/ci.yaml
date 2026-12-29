@@ -115,7 +115,7 @@ jobs:
         run: go test ${{ matrix.race }} -coverprofile=coverage.out -covermode=atomic ./...
 
       - name: Upload coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: ./coverage.out
           flags: unittests-${{ matrix.os }}
@@ -154,7 +154,7 @@ jobs:
         run: go test -tags keychain_integration -coverprofile=coverage.out -covermode=atomic -coverpkg=./... ./...
 
       - name: Upload coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: ./coverage.out
           flags: integration-macos
@@ -186,7 +186,7 @@ jobs:
         run: go test -tags keychain_integration -coverprofile=coverage.out -covermode=atomic -coverpkg=./... ./...
 
       - name: Upload coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: ./coverage.out
           flags: integration-windows
@@ -225,7 +225,7 @@ jobs:
           '
 
       - name: Upload coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: ./coverage.out
           flags: integration-linux
@@ -245,7 +245,7 @@ jobs:
       # the VM's POSIX sh. The FreeBSD go package may lag, so GOTOOLCHAIN fetches
       # the version go.mod pins.
       - name: Integration tests in a FreeBSD VM
-        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        uses: vmactions/freebsd-vm@6039daf7922cbb2e6f15e364505b13e777a06c45 # v1.6.2
         with:
           usesh: true
           prepare: |
@@ -268,7 +268,7 @@ jobs:
       # Same runtime check on OpenBSD: its godbus syscalls differ from FreeBSD's,
       # so this exercises them against gnome-keyring. pkg_add is non-interactive.
       - name: Integration tests in an OpenBSD VM
-        uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
+        uses: vmactions/openbsd-vm@e134fcc94e49365caeaf8934e490b79381d4b1b4 # v1.5.0
         with:
           usesh: true
           prepare: |
@@ -293,7 +293,7 @@ jobs:
       # NetBSD build of the exact version instead; gnome-keyring and dbus still
       # come from pkgsrc.
       - name: Integration tests in a NetBSD VM
-        uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1.5.3
+        uses: vmactions/netbsd-vm@21339cf88be0feed8dbf0021713e38f0af80efb0 # v1.5.5
         with:
           usesh: true
           prepare: |
